@@ -237,3 +237,80 @@ the grid chunked as well cost +9–14 %, which is why they are shared whole.
   retention (e.g. `mi_collect` after each candidate, if memory matters more than ~2 % speed);
   multi-start variants still hold one board and routing state each.
 * Make PGO the default release pipeline (CI step running `scripts/build-pgo.sh`).
+
+## Round 3: allocation churn (Linux, `gprofng` + dhat)
+
+A fresh profile on DAC2020_bm06 (full pipeline, this machine: 16 cores, shared/loaded) confirms
+that the remaining time is still dominated by the maze (`occupy_next_element` 67 % inclusive,
+`completeShape` 20 %) and that the allocator itself is a large single item:
+
+| Self CPU (gprofng) | share |
+|---|---|
+| `mi_page_free_list_extend` (mimalloc) | 9.6 % |
+| `TreeCursor::next_leaf_masked` | 5.5 % |
+| `LeafGrid::candidates` | 4.0 % |
+| `MazeSearchEngine::add_element` | 3.8 % |
+| `_mi_page_malloc_zero` | 3.3 % |
+| `IntOctagon::normalize` | 3.2 % |
+
+Because wall-clock A/B on a shared machine is noisy (system load 10–90), allocation counts from
+dhat were used as the robust metric. Baseline bm06 (`cargo build --release -p fastroute
+--features dhat-heap`): **6.11 GB allocated in 43,424,291 blocks**. The largest sites are:
+
+| Site | Bytes | Blocks |
+|---|---:|---:|
+| `TileShape::cutout_from_int_octagon` → `Vec<TileShape>` | 89 MB | 1,085,898 |
+| `TreeCursor::new` → `Vec<u32>` stack | 158 MB | 618,453 |
+| `restrain_shape_45` → `Vec<(IntOctagon, IntOctagon)>` | 131 MB | 455,848 |
+| `Simplex` `Arc<[Line]>` allocations | ~312 MB | ~460,000 |
+| `IntOctagon::cutout_from_int_octagon` → `Vec<IntOctagon>` | 33 MB | 921,653 |
+| maze `Vec<MazeListElement>` growth (max 2.6 MB per search) | 89 MB | 1,926 |
+
+### Applied: inline traversal stack
+
+`TreeCursor` now uses `SmallVec<[u32; 64]>` for its Java `ArrayStack` (`min_area_tree.rs`); the
+walk takes a tiny `TraversalStack` trait so caller-supplied `Vec<u32>` still works. A tree walk
+never exceeds the tree depth, so the 64 entries are inline and no allocation happens.
+
+Paired dhat runs of bm06 (same binary settings, identical SES):
+
+| | baseline | after |
+|---|---:|---:|
+| total bytes allocated | 6,114.7 MB | 5,967.5 MB |
+| total blocks | 43,424,291 | 43,046,951 |
+| `TreeCursor::new` stack bytes | 158.3 MB | **0** |
+| `TreeCursor::new` stack blocks | 618,453 | **0** |
+
+That removes 2.4 % of all allocations (and the matching allocator calls seen in the profile)
+without changing any output. `cargo test --release -p fastroute --test pipeline_parity` passes
+(6/6, including all four byte-identical Java SES comparisons and parallel determinism).
+
+### Tried and rejected in this round
+
+* Thread-local reusable `result`/`new_result` buffers in `complete_shape_45`: removed their
+  allocations but made the hot walk slower on every A/B pair (up to 24 % on pinned runs) — the
+  scratch buffers retained large capacities and lost cache locality. Reverted.
+* Inline `SmallVec` for the two `complete_shape_45` work vectors: swapping two 288-byte inline
+  vectors per obstacle is much costlier than swapping two `Vec`s; 12–60 % slower. Reverted.
+* `mi_collect(false)` between autorouter/optimizer passes: no peak-RSS reduction on bm11 or
+  CM5_MINIMA_3 (and occasionally higher RSS), so the docs' "if memory matters more than ~2 %
+  speed" suggestion does not pay off here. Reverted.
+* `lto = "fat"` instead of `thin`: no reliable gain on this machine. Kept `thin`.
+
+### Highest-value remaining work (in order)
+
+1. PGO (`scripts/build-pgo.sh`, already measured at −13…−18 % in round 2): make it the default
+   release/CI build. This is the only change with a proven double-digit speed-up left.
+2. Remove the `Vec<TileShape>` allocation from `IntOctagon::cutout_from_int_octagon_tile` by
+   emitting the non-empty octagons of the `[IntOctagon; 8]` directly into the output vector
+   (~1 M allocations / 89 MB per bm06 route). Fusing the two conversions also drops the
+   33 MB `Vec<IntOctagon>` allocation.
+3. Flat arena for the maze `TreeSet` (`fr-jcompat/treemap.rs`): one `BTreeMap` node per queued
+   element is the main source of the allocator self-time; the Java comparator reads live door
+   ids, so an index-based treap/skip list with the same comparator is needed (a heap changes
+   results and was already rejected).
+4. Avoid the per-layer `TileShape`/room-shape clones in `expand_to_other_layers` (`maze.rs`):
+   `room_arr.clone()` and a `shape().clone()` per layer are done on every drill expansion.
+5. Memoize `IntOctagon::normalize` on already-normalized intersection inputs where the caller
+   can prove normalization (3.2 % self CPU); must be gated to avoid changing Java overflow
+   behaviour on saturated coordinates.
