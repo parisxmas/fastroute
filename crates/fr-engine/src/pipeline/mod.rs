@@ -32,6 +32,7 @@
 pub mod autorouter;
 pub mod fanout;
 pub mod history;
+pub mod bends;
 pub mod optimizer;
 mod parallel_pass;
 pub mod stats;
@@ -237,6 +238,14 @@ pub fn run_pipeline(board: &mut RoutingBoard, settings: &mut RouterSettings, ctx
         stats.unclamped_optimizer_score = ctx.enhancements;
         optimizer.run_batch_loop(board, settings, ctx, &mut stats);
         outcome.optimizer_timed_out = optimizer.timed_out;
+    }
+
+    // fastroute: router.max_bend_angle (chamfer corners sharper than the limit)
+    let max_bend = settings.get_max_bend_angle();
+    if max_bend > 0.0 && max_bend < 90.0 && !ctx.stop.is_stop_requested() {
+        ctx.observe(board, &LiveEvent::Stage("bends"));
+        let accuracy = settings.trace_pull_tight_accuracy.unwrap_or(500);
+        bends::limit_bends(board, max_bend, accuracy, &ctx.stop);
     }
     outcome
 }

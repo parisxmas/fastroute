@@ -35,6 +35,7 @@ fn expected_defaults() -> RouterSettings {
         plane_as_obstacle: Some(false),
         neck_width_um: Some(0.0),
         min_trace_width_um: None,
+        max_bend_angle: None,
         strict_drc: Some(false),
         job_timeout_string: Some("12:00:00".into()),
         layers: None,

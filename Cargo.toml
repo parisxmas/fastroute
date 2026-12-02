@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-or-later"
-version = "0.1.14"
+version = "0.1.15"
 
 [profile.release]
 lto = "thin"

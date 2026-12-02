@@ -191,6 +191,10 @@ pub struct RouterSettings {
     /// fastroute extension (not in Freerouting): narrowest trace width the
     /// router may create by neck-down; 0/unset = no limit (Java behaviour).
     pub min_trace_width_um: Option<f64>,
+    /// fastroute extension (not in Freerouting): largest change of direction allowed at a
+    /// trace corner in degree. 45 = 90 degree corners are chamfered into two 45 degree bends
+    /// after optimizing; 0/unset = off (Java behaviour).
+    pub max_bend_angle: Option<f64>,
     pub strict_drc: Option<bool>,
     /// Java `jobTimeoutString` (JSON `job_timeout`), e.g. "12:00:00".
     pub job_timeout_string: Option<String>,
@@ -428,6 +432,7 @@ impl RouterSettings {
         copy(&mut self.plane_as_obstacle, &s.plane_as_obstacle, &mut n);
         copy(&mut self.neck_width_um, &s.neck_width_um, &mut n);
         copy(&mut self.min_trace_width_um, &s.min_trace_width_um, &mut n);
+        copy(&mut self.max_bend_angle, &s.max_bend_angle, &mut n);
         copy(&mut self.strict_drc, &s.strict_drc, &mut n);
         copy(&mut self.job_timeout_string, &s.job_timeout_string, &mut n);
         if let Some(src) = &s.layers {
@@ -514,6 +519,14 @@ impl RouterSettings {
     /// fastroute extension, see [`RouterSettings::min_trace_width_um`].
     pub fn get_min_trace_width_um(&self) -> f64 {
         match self.min_trace_width_um {
+            Some(v) if v > 0.0 && v.is_finite() => v,
+            _ => 0.0,
+        }
+    }
+
+    /// fastroute extension, see [`RouterSettings::max_bend_angle`]; 0 = off.
+    pub fn get_max_bend_angle(&self) -> f64 {
+        match self.max_bend_angle {
             Some(v) if v > 0.0 && v.is_finite() => v,
             _ => 0.0,
         }
