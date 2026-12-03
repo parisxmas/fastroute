@@ -28,6 +28,7 @@ use std::cmp::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use fr_geom::{IntBox, RegularTileShape, ShapeBoundingDirections, TileShape};
+use smallvec::SmallVec;
 
 use super::cow_vec::CowVec;
 use super::leaf_grid::{xy_range, LayeredGrid};
@@ -648,7 +649,7 @@ impl<O: Copy> MinAreaTree<O> {
         }
         stack.push(self.root);
         if let Some((q, oct)) = self.fast_query(shape) {
-            while let Some(n) = if oct { walk::<false, true>(&self.hot, stack, &q, 0) } else { walk::<false, false>(&self.hot, stack, &q, 0) } {
+            while let Some(n) = if oct { walk::<false, true, _>(&self.hot, stack, &q, 0) } else { walk::<false, false, _>(&self.hot, stack, &q, 0) } {
                 out.push(LeafId { index: n, generation: self.nodes[n as usize].generation });
             }
             return;
@@ -677,7 +678,7 @@ impl<O: Copy> MinAreaTree<O> {
         }
         stack.push(self.root);
         if let Some((q, oct)) = self.fast_query(shape) {
-            while let Some(n) = if oct { walk::<true, true>(&self.hot, stack, &q, mask) } else { walk::<true, false>(&self.hot, stack, &q, mask) } {
+            while let Some(n) = if oct { walk::<true, true, _>(&self.hot, stack, &q, mask) } else { walk::<true, false, _>(&self.hot, stack, &q, mask) } {
                 out.push(LeafId { index: n, generation: self.nodes[n as usize].generation });
             }
             return;
@@ -915,13 +916,15 @@ fn leaf_order<O>(oa: &O, ia: i32, ob: &O, ib: i32, cmp: &mut impl FnMut(&O, &O) 
 /// The tree must not be modified during a traversal (Java holds the read lock).
 #[derive(Clone, Debug, Default)]
 pub struct TreeCursor {
-    stack: Vec<u32>,
+    /// The Java `ArrayStack` rarely exceeds the tree depth. Keeping it inline avoids one heap
+    /// allocation per `completeShape` query (hundreds of thousands per route).
+    stack: SmallVec<[u32; 64]>,
     revision: u64,
 }
 
 impl TreeCursor {
     pub fn new() -> Self {
-        TreeCursor { stack: Vec::with_capacity(64), revision: 0 }
+        TreeCursor { stack: SmallVec::new(), revision: 0 }
     }
 
     /// Java `stack.reset(); stack.push(root)`.
@@ -939,7 +942,7 @@ impl TreeCursor {
     pub fn next_leaf_masked<O: Copy>(&mut self, tree: &MinAreaTree<O>, query: &RegularTileShape, mask: u64) -> Option<LeafId> {
         debug_assert_eq!(self.revision, tree.revision, "MinAreaTree modified during traversal");
         if let Some((q, oct)) = tree.fast_query(query) {
-            let n = if oct { walk::<true, true>(&tree.hot, &mut self.stack, &q, mask) } else { walk::<true, false>(&tree.hot, &mut self.stack, &q, mask) };
+            let n = if oct { walk::<true, true, _>(&tree.hot, &mut self.stack, &q, mask) } else { walk::<true, false, _>(&tree.hot, &mut self.stack, &q, mask) };
             return n.map(|n| LeafId { index: n, generation: tree.nodes[n as usize].generation });
         }
         while let Some(n) = self.stack.pop() {
@@ -963,7 +966,7 @@ impl TreeCursor {
     pub fn next_leaf<O: Copy>(&mut self, tree: &MinAreaTree<O>, query: &RegularTileShape) -> Option<LeafId> {
         debug_assert_eq!(self.revision, tree.revision, "MinAreaTree modified during traversal");
         if let Some((q, oct)) = tree.fast_query(query) {
-            let n = if oct { walk::<false, true>(&tree.hot, &mut self.stack, &q, 0) } else { walk::<false, false>(&tree.hot, &mut self.stack, &q, 0) };
+            let n = if oct { walk::<false, true, _>(&tree.hot, &mut self.stack, &q, 0) } else { walk::<false, false, _>(&tree.hot, &mut self.stack, &q, 0) };
             return n.map(|n| LeafId { index: n, generation: tree.nodes[n as usize].generation });
         }
         while let Some(n) = self.stack.pop() {
@@ -983,13 +986,42 @@ impl TreeCursor {
     }
 }
 
+/// The push/pop operations needed from a traversal stack. Implemented for both the caller
+/// supplied `Vec<u32>` and the inline [`SmallVec`] of a [`TreeCursor`].
+trait TraversalStack {
+    fn push_node(&mut self, n: u32);
+    fn pop_node(&mut self) -> Option<u32>;
+}
+
+impl TraversalStack for Vec<u32> {
+    #[inline(always)]
+    fn push_node(&mut self, n: u32) {
+        self.push(n);
+    }
+    #[inline(always)]
+    fn pop_node(&mut self) -> Option<u32> {
+        self.pop()
+    }
+}
+
+impl TraversalStack for SmallVec<[u32; 64]> {
+    #[inline(always)]
+    fn push_node(&mut self, n: u32) {
+        self.push(n);
+    }
+    #[inline(always)]
+    fn pop_node(&mut self) -> Option<u32> {
+        self.pop()
+    }
+}
+
 /// One step of the Java `ArrayStack` traversal on the compact node data: pops nodes until a leaf
 /// whose bounds intersect the query `q` is found (inner nodes whose bounds intersect push
 /// `first`, then `second`). `MASKED`: also skip nodes whose mask has no bit in common with
 /// `mask`. `OCT`: octagon (else box) parameters.
 #[inline(always)]
-fn walk<const MASKED: bool, const OCT: bool>(hot: &[HotNode], stack: &mut Vec<u32>, q: &[i32; 8], mask: u64) -> Option<u32> {
-    while let Some(n) = stack.pop() {
+fn walk<const MASKED: bool, const OCT: bool, S: TraversalStack>(hot: &[HotNode], stack: &mut S, q: &[i32; 8], mask: u64) -> Option<u32> {
+    while let Some(n) = stack.pop_node() {
         let h = &hot[n as usize];
         if MASKED && h.mask & mask == 0 {
             continue;
@@ -999,8 +1031,8 @@ fn walk<const MASKED: bool, const OCT: bool>(hot: &[HotNode], stack: &mut Vec<u3
             if h.first == NONE {
                 return Some(n);
             }
-            stack.push(h.first);
-            stack.push(h.second);
+            stack.push_node(h.first);
+            stack.push_node(h.second);
         }
     }
     None
