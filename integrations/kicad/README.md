@@ -113,6 +113,22 @@ Clearances not in KiCad's Specctra export are added as keepouts: the copper-to-e
 around cutouts inside the board outline, the local clearance of pads without a net (fiducials,
 mounting pads), and `hole_clearance` rules of the `.kicad_dru` for holes without a net.
 
+`clearance` rules that select pads by their own properties apply to pads with a net too: the
+condition may use `A.Type == 'Pad'`, `A.memberOfFootprint('RV*')`, `A.NetClass` / `A.NetName`
+and `A.Hole_Size_X/Y`, joined by `&&`, `||`, `!` and parentheses, but not item B. Each rule
+becomes a clearance class that the matching pins get in the DSN placement, so traces and vias
+of other nets keep that distance from them (never less than the net class clearance), e.g. to
+keep hand-soldered pads free:
+
+```
+(rule "hand-soldered pads"
+  (condition "A.Type == 'Pad' && (A.memberOfFootprint('J*') || A.memberOfFootprint('RV*'))")
+  (constraint clearance (min 0.5mm)))
+```
+
+Rules between two pads (`A.Type == 'Pad' && B.Type == 'Pad'`) only concern fixed copper and are
+reported as such.
+
 `.kicad_dru` rules the plugin cannot carry over are listed as warnings before routing, with the
 reason; nets longer than a `length (max …)` rule are listed after routing.
 

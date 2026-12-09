@@ -7,6 +7,7 @@ this works both inside the PCB editor and headless (see route_cli.py).
 """
 
 import fnmatch
+import math
 import os
 import platform
 import re
@@ -640,6 +641,10 @@ def dru_warnings(board, layer_widths=()):
             cls = re.fullmatch(r"\s*A\.NetClass\s*==\s*'([^']*)'\s*", cond_text)
             handled = bool(cls) and (cls.group(1), layer.group(1)) in width_keys
         if handled:
+            if name in _PAD_PAIR_RULES:
+                out.append(f"rule '{name}': applies between pads only (fixed copper), nothing to route; KiCad's DRC checks it")
+            if name in _PAD_RULES_STRICTER:
+                out.append(f"rule '{name}': applied to the matching pads, but not below their net class clearance (stricter)")
             if name in _TYPE_DROPPED_RULES:
                 out.append(f"rule '{name}': applied to all item types (its A.Type/B.Type terms cannot be translated; this is stricter)")
             if "length" in relevant and re.search(r"\(constraint\s+length\s+[^\n]*\(max\s", body):
@@ -816,6 +821,9 @@ def unlock_tracks(board, ids):
             t.SetLocked(False)
 
 
+_KEEPOUT_CIRCLE_MARGIN_UM = 50.0
+
+
 def add_hole_clearance_keepouts(board, dsn_path, ignored_classes=()):
     """Carries `hole_clearance` rules of the .kicad_dru into the DSN as keepout circles
     around the matching pad holes (hole radius + clearance) on all copper layers.
@@ -858,7 +866,8 @@ def add_hole_clearance_keepouts(board, dsn_path, ignored_classes=()):
             continue
         for pad in matched:
             pos = pad.GetPosition()
-            d_um = (max(pad.GetDrillSize().x, pad.GetDrillSize().y) / 1000.0) + 2 * clearance_mm * 1000.0
+            # + margin: the router approximates the circle by a polygon inside it, KiCad measures exactly
+            d_um = (max(pad.GetDrillSize().x, pad.GetDrillSize().y) / 1000.0) + 2 * clearance_mm * 1000.0 + 2 * _KEEPOUT_CIRCLE_MARGIN_UM
             for layer in copper:
                 keepouts.append(f'    (keepout "" (circle {layer} {d_um:.3f} {pos.x / 1000.0:.3f} {-pos.y / 1000.0:.3f}))\n')
             holes += 1
@@ -872,6 +881,172 @@ def add_hole_clearance_keepouts(board, dsn_path, ignored_classes=()):
     at = text.rfind("\n", 0, at) + 1
     Path(dsn_path).write_text(text[:at] + "".join(keepouts) + text[at:], encoding="utf-8")
     return holes
+
+
+_PAD_PAIR_RULES = set()  # clearance rules between pads only (fixed copper): nothing to route
+_PAD_RULES_STRICTER = set()  # pad clearance rules applied at least as strict as the net class
+
+
+def _dsn_image_pins(text):
+    """{image name: [(pin id, x, y)]} of the DSN library (DSN units, y up)."""
+    images = {}
+    start = text.find("(library")
+    if start < 0:
+        return images
+    end = _scope_end(text, start)
+    for m in re.finditer(r"\(image\s+(\"(?:[^\"\\]|\\.)*\"|[^\s()]+)", text[start:end]):
+        at = start + m.start()
+        scope = text[at:_scope_end(text, at)]
+        pins = []
+        for p in re.finditer(r"\(pin\s+(?:\"[^\"]*\"|[^\s()]+)\s*(?:\(rotate\s+[-\d.]+\)\s*)?(\"[^\"]*\"|[^\s()]+)\s+([-\d.]+)\s+([-\d.]+)", scope):
+            pins.append((p.group(1).strip('"'), float(p.group(2)), float(p.group(3))))
+        images[m.group(1).strip('"')] = pins
+    return images
+
+
+def _dsn_pin_ids(fp, pins, unit_um):
+    """{pad index: DSN pin id} for the pads of a footprint, given the pins of its DSN image.
+
+    Pads with a unique number are matched by name. Pads without a number (KiCad exports
+    them as @1, @2, ...) or with a repeated number are matched by position; the mapping of
+    board to image coordinates (rotation direction, mirroring of back-side footprints) is
+    calibrated on the named pads."""
+    by_id = {pid: (x, y) for pid, x, y in pins}
+    pads = list(fp.Pads())
+    numbers = [p.GetNumber() for p in pads]
+    origin = fp.GetPosition()
+    angle = math.radians(fp.GetOrientationDegrees())
+
+    def local(pad, variant):
+        rot, sx, sy = variant
+        dx = (pad.GetPosition().x - origin.x) / 1000.0 / unit_um
+        dy = (pad.GetPosition().y - origin.y) / 1000.0 / unit_um
+        a = rot * angle
+        lx = dx * math.cos(a) - dy * math.sin(a)
+        ly = dx * math.sin(a) + dy * math.cos(a)
+        return sx * lx, sy * ly
+
+    def unique(n):
+        return n and numbers.count(n) == 1 and n in by_id
+
+    named = [p for p in pads if unique(p.GetNumber())]
+    variants = [(r, sx, sy) for r in (1, -1) for sx in (1, -1) for sy in (1, -1)]
+    best = min(variants, key=lambda v: sum(math.dist(local(p, v), by_id[p.GetNumber()]) for p in named)) if named else (1, 1, -1)
+    result = {}
+    for i, pad in enumerate(pads):
+        if unique(pad.GetNumber()):
+            result[i] = pad.GetNumber()
+            continue
+        pos = local(pad, best)
+        near = min(pins, key=lambda q: math.dist(pos, (q[1], q[2])), default=None)
+        if near and math.dist(pos, (near[1], near[2])) < 50.0 / unit_um:
+            result[i] = near[0]
+    return result
+
+
+def add_dru_pad_clearances(board, dsn_path):
+    """Carries `clearance` rules of the .kicad_dru that select pads into the DSN.
+
+    The condition is evaluated for each pad as item A (A.Type == 'Pad', memberOfFootprint(),
+    A.NetClass/A.NetName, A.Hole_Size_X/Y, see _PadExpr) and may not test item B, so the
+    clearance applies between the matching pads and everything else, as in KiCad. Each rule
+    becomes an empty Specctra net class with that clearance plus class_class rules against
+    every other class (at least the class's own clearance), and the matching pins get it as
+    their clearance class in the placement scope (a later rule wins, as in KiCad). A rule
+    whose items are both pads (A.Type == 'Pad' && B.Type == 'Pad') only concerns fixed copper;
+    it is reported, not translated. Returns the number of pins that got a clearance class."""
+    try:
+        dru = Path(board.GetFileName()).with_suffix(".kicad_dru")
+        rules_text = dru.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return 0
+    text = Path(dsn_path).read_text(encoding="utf-8", errors="replace")
+    unit_um = 1000.0 if re.search(r"\(resolution\s+mm\b", text) else 1.0
+    own = {}
+    for m in re.finditer(r"\(class\s+\"?([^\s\"()]+)", text):
+        scope = text[m.start():_scope_end(text, m.start())]
+        c = re.search(r"\(rule\b[^()]*(?:\([^()]*\)[^()]*)*?\(clearance\s+([\d.]+)\)", scope)
+        if c:
+            own.setdefault(m.group(1), float(c.group(1)))
+    assign, classes = {}, []
+    for name, body in _DRU_RULE.findall(rules_text):
+        cond = re.search(r"\(condition\s+\"([^\"]*)\"", body)
+        cons = re.search(r"\(constraint\s+clearance\s+\(min\s+([\d.]+)\s*(mm|mil|um)?\)", body)
+        if not cond or not cons:
+            continue
+        cond_text = cond.group(1)
+        if re.search(r"\bB\.", cond_text):
+            if re.search(r"A\.Type\s*==\s*'Pad'", cond_text) and re.search(r"B\.Type\s*==\s*'Pad'", cond_text):
+                _PAD_PAIR_RULES.add(name)
+                _HANDLED_RULES.add(name)
+            continue
+        if "memberOfFootprint" not in cond_text and not re.search(r"A\.Type\s*==\s*'Pad'", cond_text):
+            continue  # net class / net name rules: add_dru_class_clearances
+        expr = _PadExpr(cond_text)
+        if not expr.ok:
+            continue
+        value = float(cons.group(1)) * {"mm": 1000.0, "mil": 25.4, "um": 1.0}[cons.group(2) or "mm"] / unit_um
+        matched, usable = [], True
+        for fp in board.GetFootprints():
+            for i, pad in enumerate(fp.Pads()):
+                r = expr(pad)
+                if r is None:
+                    usable = False
+                    break
+                if r:
+                    matched.append((fp.GetReference(), i))
+            if not usable:
+                break
+        if not usable or not matched:
+            continue
+        cls = f"fr_pad_{len(classes) + 1}"
+        classes.append((cls, value))
+        for key in matched:
+            assign[key] = cls
+        _HANDLED_RULES.add(name)
+        if any(value < c for c in own.values()):
+            _PAD_RULES_STRICTER.add(name)
+    if not assign:
+        return 0
+    images = _dsn_image_pins(text)
+    footprints = {fp.GetReference(): fp for fp in board.GetFootprints()}
+    per_fp = {}
+    for (ref, i), cls in assign.items():
+        per_fp.setdefault(ref, []).append((i, cls))
+    start = text.find("(placement")
+    if start < 0:
+        return 0
+    end = _scope_end(text, start)
+    inserts, done = [], 0
+    for ref, items in per_fp.items():
+        m = re.compile(r"\(place\s+\"?" + re.escape(ref.replace('"', "")) + r"\"?\s").search(text, start, end)
+        if not m:
+            continue
+        comp = text.rfind("(component", start, m.start())
+        image = re.match(r"\(component\s+(\"(?:[^\"\\]|\\.)*\"|[^\s()]+)", text[comp:]).group(1).strip('"')
+        ids = _dsn_pin_ids(footprints[ref], images.get(image, []), unit_um)
+        found = [(ids[i], cls) for i, cls in items if i in ids]
+        if found:
+            pins = "".join(f" (pin {_dsn_quote(pid)} (clearance_class {cls}))" for pid, cls in found)
+            inserts.append((_scope_end(text, m.start()) - 1, pins))
+            done += len(found)
+    for pos, pins in sorted(inserts, reverse=True):
+        text = text[:pos] + pins + text[pos:]
+    start = text.find("(network")
+    if start < 0:
+        return 0
+    end = _scope_end(text, start)
+    lines = []
+    for cls, value in classes:
+        lines.append(f"    (class {cls} (rule (clearance {value:g})))\n")
+        for other, c in sorted(own.items()):
+            lines.append(f"    (class_class (classes {cls} {other}) (rule (clearance {max(value, c):g})))\n")
+    for i, (a, va) in enumerate(classes):
+        for b, vb in classes[i + 1:]:
+            lines.append(f"    (class_class (classes {a} {b}) (rule (clearance {max(va, vb):g})))\n")
+    text = text[: end - 1] + "".join(lines) + "  " + text[end - 1 :]
+    Path(dsn_path).write_text(text, encoding="utf-8")
+    return done
 
 
 def _insert_structure_keepouts(dsn_path, keepouts):
@@ -1386,6 +1561,8 @@ class Router:
         fix_rule_area_keepouts(self.board, self._dsn)
         _HANDLED_RULES.clear()
         _TYPE_DROPPED_RULES.clear()
+        _PAD_PAIR_RULES.clear()
+        _PAD_RULES_STRICTER.clear()
         self.dru_rules = add_dru_class_clearances(self.board, self._dsn)
         self.layer_widths = add_dru_layer_widths(self.board, self._dsn)
         ignored = set()
@@ -1393,6 +1570,7 @@ class Router:
             if a.startswith("--router.autorouter.ignore_net_classes="):
                 ignored |= {c.strip() for c in a.split("=", 1)[1].split(",") if c.strip()}
         self.hole_keepouts = add_hole_clearance_keepouts(self.board, self._dsn, ignored)
+        self.pad_clearances = add_dru_pad_clearances(self.board, self._dsn)
         self.cutout_keepouts = add_cutout_edge_keepouts(self.board, self._dsn)
         self.pad_keepouts = add_netless_pad_keepouts(self.board, self._dsn)
         self._tune = self._dsn.with_name("tune.txt")
