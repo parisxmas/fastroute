@@ -667,7 +667,126 @@ fn trace_trace_contact_point(this: &Item, other: &Item) -> Option<Point> {
     }
 }
 
+/// The point of the polyline through `corners` nearest to `p`: (distance, segment index
+/// (0 = from corner 0 to corner 1), point).
+fn nearest_on_polyline(corners: &[FloatPoint], p: &FloatPoint) -> Option<(f64, usize, FloatPoint)> {
+    let mut best: Option<(f64, usize, FloatPoint)> = None;
+    for (i, w) in corners.windows(2).enumerate() {
+        let (a, b) = (w[0], w[1]);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len2 = dx * dx + dy * dy;
+        let s = if len2 > 0.0 { (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let q = FloatPoint::new(a.x + s * dx, a.y + s * dy);
+        let d = q.distance(p);
+        if best.as_ref().is_none_or(|(bd, _, _)| d < *bd) {
+            best = Some((d, i, q));
+        }
+    }
+    best
+}
+
 impl BasicBoard {
+    /// fastroute: a trace end lying on another trace of its net away from that trace's ends
+    /// (a T-joint, common in hand-drawn KiCad wiring) is not a contact: Freerouting joins traces
+    /// only at common end corners, and never splits a fixed trace to make one, so the connection
+    /// stays "unrouted" (parisxmas/fastroute#11). Splits the other trace at the point of its
+    /// centre line nearest to the end (rounded to the grid; its geometry moves by less than one
+    /// unit) and, if that point is not the end itself, adds a short trace from the end to it
+    /// (inside the other trace's copper). The pieces keep layer, width, nets, clearance class and
+    /// fixed state. Returns the number of joints made.
+    pub fn split_traces_at_t_joints(&mut self) -> usize {
+        let mut joints = 0;
+        // each end is joined once (an end off the centre line stays inside the pieces' copper)
+        let mut done: std::collections::HashSet<(Point, LayerNo)> = std::collections::HashSet::new();
+        // one split per trace and round, since a split replaces the trace
+        for _round in 0..1000 {
+            let mut touched: std::collections::HashSet<ItemKey> = std::collections::HashSet::new();
+            let mut work: Vec<(ItemKey, ItemKey, Point)> = Vec::new(); // (end trace, trace to split, end)
+            for key in self.get_traces() {
+                let t = self.item(key);
+                let layer = t.trace().layer;
+                for end in [t.first_corner(), t.last_corner()] {
+                    if done.contains(&(end.clone(), layer)) {
+                        continue;
+                    }
+                    for o in self.overlapping_objects(&point_shape(&end), layer) {
+                        let TreeObject::Item { key: other_key, .. } = o else { continue };
+                        if other_key == key || touched.contains(&other_key) || touched.contains(&key) {
+                            continue;
+                        }
+                        let other = self.item(other_key);
+                        if !other.is_trace() || !other.shares_net(t) || other.first_corner() == end || other.last_corner() == end {
+                            continue;
+                        }
+                        touched.insert(other_key);
+                        touched.insert(key);
+                        work.push((key, other_key, end.clone()));
+                        break;
+                    }
+                }
+            }
+            if work.is_empty() {
+                break;
+            }
+            for (end_key, split_key, end) in work {
+                let layer = self.item(end_key).trace().layer;
+                done.insert((end.clone(), layer));
+                if let Some(q) = self.split_trace_at_t_joint(end_key, split_key, &end) {
+                    // the new ends of the pieces are joined as well
+                    done.insert((q, layer));
+                    joints += 1;
+                }
+            }
+        }
+        joints
+    }
+
+    /// Returns the joint point on the split trace, `None` if nothing was joined.
+    fn split_trace_at_t_joint(&mut self, end_key: ItemKey, split_key: ItemKey, end: &Point) -> Option<Point> {
+        let s = self.item(split_key);
+        let poly = &s.trace().polyline;
+        let corners: Vec<Point> = (0..poly.corner_count()).map(|i| poly.corner(i)).collect();
+        let float_corners: Vec<FloatPoint> = corners.iter().map(|c| c.to_float()).collect();
+        let end_f = end.to_float();
+        let (dist, seg, q) = nearest_on_polyline(&float_corners, &end_f)?;
+        let half_width = s.trace().half_width;
+        if dist > half_width as f64 {
+            return None;
+        }
+        let q = Point::from(q.round());
+        let (layer, nets, cl, fixed) = (s.trace().layer, s.net_numbers().to_vec(), s.clearance_class, s.fixed_state());
+        let mut first: Vec<Point> = corners[..=seg].to_vec();
+        let mut second: Vec<Point> = corners[seg + 1..].to_vec();
+        if first.last() != Some(&q) {
+            first.push(q.clone());
+        }
+        if second.first() != Some(&q) {
+            second.insert(0, q.clone());
+        }
+        let at_end = first.len() < 2 || second.len() < 2;
+        if !at_end {
+            self.remove_item_unchecked(split_key);
+            for piece in [first, second] {
+                let tp = super::optimize::tracked::TPolyline::fresh(fr_geom::Polyline::from_points(&piece));
+                self.insert_trace_without_cleaning_tracked(tp, layer, half_width, &nets, cl, fixed);
+            }
+        }
+        if q != *end {
+            let e = self.item(end_key);
+            let bridge_half_width = e.trace().half_width.min(half_width - dist.ceil() as i32);
+            if bridge_half_width > 0 {
+                let (enets, ecl, efixed) = (e.net_numbers().to_vec(), e.clearance_class, e.fixed_state());
+                let tp = super::optimize::tracked::TPolyline::fresh(fr_geom::Polyline::from_points(&[end.clone(), q.clone()]));
+                self.insert_trace_without_cleaning_tracked(tp, layer, bridge_half_width, &enets, ecl, efixed);
+            } else if at_end {
+                return None;
+            }
+        } else if at_end {
+            return None;
+        }
+        Some(q)
+    }
+
     /// fastroute: trace ends that lie in the copper of a pin or via of their net but not at its
     /// center (KiCad's Specctra export rounds them, e.g. 0.5 um off the pad center) are not
     /// connected in the contact model, so the pin stays "unrouted" although the maze search

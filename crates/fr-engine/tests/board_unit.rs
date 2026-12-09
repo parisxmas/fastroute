@@ -195,3 +195,46 @@ fn bridge_into_a_small_via_stays_clear_of_other_nets() {
     assert_eq!(n, 1, "the off-centre trace end is bridged");
     assert_eq!(clearance_violation_count(&b, other), 0, "the bridge left the via's copper");
 }
+
+fn fixed_segment(board: &mut BasicBoard, x0: i32, y0: i32, x1: i32, y1: i32, net: i32) -> ItemKey {
+    let p = Polyline::from_int_points(&[IntPoint::new(x0, y0), IntPoint::new(x1, y1)]);
+    board.insert_trace_without_cleaning(p, 0, 100, &[net], 1, FixedState::UserFixed).unwrap()
+}
+
+/// parisxmas/fastroute#11: a fixed trace ending on the middle of another fixed trace.
+#[test]
+fn fixed_t_joint_is_split_into_a_contact() {
+    let mut b = board();
+    let bar = fixed_segment(&mut b, 1000, 5000, 9000, 5000, 1);
+    let stem = fixed_segment(&mut b, 5000, 1000, 5000, 5000, 1);
+    assert!(!b.connected_set(stem, 1, false).contains(b.item(bar).id()));
+    assert_eq!(b.split_traces_at_t_joints(), 1);
+    let joint = Point::Int(IntPoint::new(5000, 5000));
+    let traces = b.get_traces();
+    assert_eq!(traces.len(), 3);
+    for &t in &traces {
+        let item = b.item(t);
+        assert!(item.first_corner() == joint || item.last_corner() == joint);
+        assert_eq!(item.fixed_state(), FixedState::UserFixed);
+        assert!(b.validate_tree_entries(t));
+    }
+    assert_eq!(b.connected_set(stem, 1, false).len(), 3);
+    // nothing left to join
+    assert_eq!(b.split_traces_at_t_joints(), 0);
+}
+
+/// An end inside the other trace's copper but off its centre line gets a bridge to it.
+#[test]
+fn t_joint_off_the_centre_line_gets_a_bridge() {
+    let mut b = board();
+    fixed_segment(&mut b, 1000, 5000, 9000, 5000, 1);
+    let stem = fixed_segment(&mut b, 5000, 1000, 5003, 4960, 1);
+    assert_eq!(b.split_traces_at_t_joints(), 1);
+    assert_eq!(b.get_traces().len(), 4);
+    assert_eq!(b.connected_set(stem, 1, false).len(), 4);
+    // other nets are left alone
+    let mut c = board();
+    fixed_segment(&mut c, 1000, 5000, 9000, 5000, 1);
+    fixed_segment(&mut c, 5000, 1000, 5000, 5000, 2);
+    assert_eq!(c.split_traces_at_t_joints(), 0);
+}

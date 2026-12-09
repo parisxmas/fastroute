@@ -474,6 +474,10 @@ fn run() -> Result<(), String> {
         if n > 0 {
             log::info!(target: "fastroute", "{n} trace ends inside a pad but off its center joined to the center");
         }
+        let n = board.split_traces_at_t_joints();
+        if n > 0 {
+            log::info!(target: "fastroute", "{n} trace ends on the middle of another trace (T-joints) joined to it");
+        }
     }
     log::info!(
         target: "fastroute",

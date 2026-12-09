@@ -791,6 +791,12 @@ impl BasicBoard {
         if self.is_deletion_forbidden(key) {
             return;
         }
+        self.remove_item_unchecked(key);
+    }
+
+    /// [`Self::remove_item`] also for items whose deletion is forbidden (fastroute: a fixed
+    /// trace replaced by its pieces, see `split_traces_at_t_joints`).
+    pub(crate) fn remove_item_unchecked(&mut self, key: ItemKey) {
         self.additional_update_after_change(key);
         self.tree_remove(key);
         self.journal_delete(key);
