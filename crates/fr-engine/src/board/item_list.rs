@@ -35,22 +35,35 @@ pub type IdOrderedMap = BTreeMap<Reverse<i32>, ItemKey>;
 
 /// Java `TreeSet<Item>`: a set of items ordered by descending id. Adding an item whose id is
 /// already contained keeps the old entry (Java `TreeSet.add` returns false).
+///
+/// Representation: a sorted `Vec` (descending id) rather than a `BTreeMap`. These sets are
+/// built transiently all over the routing loops (pick/contact/connection sets are usually
+/// small), where a BTree node allocation per ~11 inserts dominated; a sorted vec inserts by
+/// binary search + `memmove`, iterates as a slice, and clones by `memcpy`. Iteration order
+/// (descending id) and duplicate handling are unchanged.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ItemSet {
-    map: IdOrderedMap,
+    /// `(id, key)` pairs sorted by descending id, unique by id.
+    entries: Vec<(i32, ItemKey)>,
 }
 
 impl ItemSet {
     pub fn new() -> Self {
-        ItemSet { map: BTreeMap::new() }
+        ItemSet { entries: Vec::new() }
+    }
+
+    /// Position of `id` in the descending-id order: `Ok(i)` if present, `Err(i)` = insertion point.
+    #[inline]
+    fn position(&self, id: i32) -> Result<usize, usize> {
+        self.entries.binary_search_by(|&(eid, _)| eid.cmp(&id).reverse())
     }
 
     /// Java `add`: true if the set did not contain an item with this id.
     pub fn insert(&mut self, id: ItemId, key: ItemKey) -> bool {
-        match self.map.entry(Reverse(id.0)) {
-            std::collections::btree_map::Entry::Occupied(_) => false,
-            std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(key);
+        match self.position(id.0) {
+            Ok(_) => false,
+            Err(i) => {
+                self.entries.insert(i, (id.0, key));
                 true
             }
         }
@@ -58,64 +71,107 @@ impl ItemSet {
 
     /// Java `contains` (compares by id).
     pub fn contains(&self, id: ItemId) -> bool {
-        self.map.contains_key(&Reverse(id.0))
+        self.position(id.0).is_ok()
     }
 
     /// Java `remove` (by id).
     pub fn remove(&mut self, id: ItemId) -> bool {
-        self.map.remove(&Reverse(id.0)).is_some()
+        match self.position(id.0) {
+            Ok(i) => {
+                self.entries.remove(i);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.entries.is_empty()
     }
 
     /// The keys in set order (descending id).
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = ItemKey> + '_ {
-        self.map.values().copied()
+        self.entries.iter().map(|&(_, k)| k)
     }
 
     /// `(id, key)` pairs in set order.
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = (ItemId, ItemKey)> + '_ {
-        self.map.iter().map(|(r, k)| (ItemId(r.0), *k))
+        self.entries.iter().map(|&(id, k)| (ItemId(id), k))
     }
 
     /// The ids in set order.
     pub fn ids(&self) -> impl DoubleEndedIterator<Item = ItemId> + '_ {
-        self.map.keys().map(|r| ItemId(r.0))
+        self.entries.iter().map(|&(id, _)| ItemId(id))
     }
 
     /// The first element (largest id).
     pub fn first(&self) -> Option<ItemKey> {
-        self.map.values().next().copied()
+        self.entries.first().map(|&(_, k)| k)
     }
 
-    /// Java `addAll`.
+    /// Java `addAll`: merges `other` in (both sides are sorted by descending id, so this is a
+    /// linear merge; on a duplicate id the existing entry is kept, like repeated `insert`).
     pub fn extend_from(&mut self, other: &ItemSet) {
-        for (id, key) in other.entries() {
-            self.insert(id, key);
+        if other.is_empty() {
+            return;
         }
+        if self.is_empty() {
+            self.entries.clone_from(&other.entries);
+            return;
+        }
+        let mut merged: Vec<(i32, ItemKey)> = Vec::with_capacity(self.entries.len() + other.entries.len());
+        let (mut i, mut j) = (0, 0);
+        while i < self.entries.len() && j < other.entries.len() {
+            let (eid, o) = (self.entries[i].0, other.entries[j].0);
+            if eid > o {
+                merged.push(self.entries[i]);
+                i += 1;
+            } else if eid < o {
+                merged.push(other.entries[j]);
+                j += 1;
+            } else {
+                merged.push(self.entries[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+        merged.extend_from_slice(&self.entries[i..]);
+        merged.extend_from_slice(&other.entries[j..]);
+        self.entries = merged;
     }
 
     /// Java `removeAll`.
     pub fn remove_all(&mut self, other: &ItemSet) {
-        for id in other.ids() {
-            self.remove(id);
+        if other.is_empty() {
+            return;
         }
+        self.entries.retain(|&(id, _)| other.position(id).is_err());
     }
 
     /// Java `Collections.disjoint`.
     pub fn is_disjoint(&self, other: &ItemSet) -> bool {
-        other.ids().all(|id| !self.contains(id))
+        // both sorted descending: linear two-pointer scan
+        let (mut i, mut j) = (0, 0);
+        while i < self.entries.len() && j < other.entries.len() {
+            let (a, b) = (self.entries[i].0, other.entries[j].0);
+            if a == b {
+                return false;
+            } else if a > b {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        true
     }
 
     /// Removes the elements for which `f` returns false.
     pub fn retain(&mut self, mut f: impl FnMut(ItemKey) -> bool) {
-        self.map.retain(|_, k| f(*k));
+        self.entries.retain(|&(_, k)| f(k));
     }
 }
 

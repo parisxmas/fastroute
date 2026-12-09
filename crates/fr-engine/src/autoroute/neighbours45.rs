@@ -3,13 +3,13 @@
 use std::cmp::Ordering;
 
 use fr_geom::limits::CRIT_INT;
-use fr_geom::{ConvexShape, IntOctagon, TileShape};
+use fr_geom::{ConvexShape, IntOctagon, RegularTileShape, TileShape};
 use fr_jcompat::JavaTreeSet;
 
 use crate::board::{RoutingBoard, TreeObject};
 
 use super::engine::{AutorouteEngine, FromRoom, RoomId};
-use super::neighbours::{completed_room_of, from_room_layer, from_room_shape, neighbour_room_of, sort_entries};
+use super::neighbours::{completed_room_of, from_room_layer, from_room_shape, neighbour_room_of};
 use super::rooms::IncompleteFreeSpaceExpansionRoom;
 use super::JResult;
 
@@ -199,19 +199,34 @@ fn calculate_neighbours(eng: &mut AutorouteEngine, board: &mut RoutingBoard, roo
     };
     let completed_is_free = eng.room(completed_room).is_complete_free();
     let completed_is_obstacle = eng.room(completed_room).is_obstacle();
-    let mut overlapping_objects = board.overlapping_tree_entries_list(eng.tree, &ConvexShape::Tile(room_shape.clone()), layer, &[]);
-    sort_entries(&mut overlapping_objects);
+    let mut overlapping_objects = board.overlapping_tree_entries_list_with_bounds(eng.tree, &ConvexShape::Tile(room_shape.clone()), layer, &[]);
+    // stable sort by object id and shape index, as in `sort_entries`
+    overlapping_objects.sort_by(|a, b| {
+        let id_diff = a.0.object.id().wrapping_sub(b.0.object.id());
+        if id_diff != 0 {
+            return id_diff.cmp(&0);
+        }
+        a.0.shape_index.wrapping_sub(b.0.shape_index).cmp(&0)
+    });
     // Calculate the touching neighbour objects and sort them in counterclock sense around the
     // border of the room shape.
-    for current_entry in overlapping_objects {
+    for (current_entry, leaf_bounds) in overlapping_objects {
         let object = current_entry.object;
         if completed_is_free && !board.object_is_trace_obstacle(object, net_number) {
             eng.set_net_dependent(completed_room);
             eng.add_target_door_if_connected(board, completed_room, object, current_entry.shape_index, net_number);
             continue;
         }
-        let current_shape = board.object_tree_shape(eng.tree, object, current_entry.shape_index).expect("tree shape is null");
-        let current_oct = current_shape.bounding_octagon().expect("bounding octagon");
+        // The leaf's bounding shape is the bounding octagon of the tree shape (45-degree tree);
+        // use it directly instead of fetching the shape (fallback keeps the old computation).
+        let current_oct = match leaf_bounds {
+            RegularTileShape::IntOctagon(o) => o,
+            _ => board
+                .object_tree_shape(eng.tree, object, current_entry.shape_index)
+                .expect("tree shape is null")
+                .bounding_octagon()
+                .expect("bounding octagon"),
+        };
         let intersection = room_oct.intersection_int_octagon(&current_oct);
         let dimension = intersection.dimension();
         if dimension > 1 && completed_is_obstacle {
