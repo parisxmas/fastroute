@@ -227,6 +227,42 @@ Time: parallel mode unchanged or faster; exact mode (single thread) +3–4 % (CM
 interf_u 14.8 → 15.4 s) from the chunked node and slot reads. Storing the traversal array and
 the grid chunked as well cost +9–14 %, which is why they are shared whole.
 
+## Round 3
+
+Same rules as rounds 1–2 (result-neutral; SES byte-identical to the pre-change binary in
+`--parity` mode and in the deterministic parallel configuration
+`--time-limit-mode=count --optimizer-mode=parallel` with 1 and 4 threads; the default mode's
+wall-clock time budgets make its output timing-dependent even between runs of the same binary).
+Profiled on a loaded Linux machine (16 cores, load from other work), so wall-clock numbers are
+noisy (±30 %); the load-independent metrics are hardware instruction/branch/cache-miss counts
+(`perf_event_open`, user space only) and dhat allocation totals.
+
+| # | Change | Where | Measured effect |
+|---|---|---|---|
+| R3.1 | `complete_shape_45/90` take the obstacle shape from the leaf's stored bounding shape instead of fetching the tree shape and computing its bounding octagon/box per obstacle (the leaf bounds are exactly that); `object_shape_layer` answered from the leaf mask when it is exactly the layer bit | `board/complete_shape.rs`, `board/search_tree.rs` (`object_on_layer`, `verify_leaf_bounds`), `datastructures/min_area_tree.rs` (`LeafRef.mask`) | part of the totals below |
+| R3.2 | `ItemSet` is a sorted `Vec<(id, key)>` (descending id) instead of a `BTreeMap`; sets are built transiently all over the routing loops and a BTree node allocation per ~11 inserts dominated their cost. `extend_from` is a linear merge, iteration order and duplicate handling unchanged | `board/item_list.rs` | part of the totals below |
+| R3.3 | Scratch buffers reused across calls (per-thread take/put pools, at most two kept): the traversal stack in `tree_overlaps_on_layer`, the clearance-sorted list, the `TreeCursor`s and the temporary stack in `complete_shape_default`; `complete_shape_90` reuses its result buffers and only unions newly added rooms (as the 45-degree tree already did) | `board/search_tree.rs`, `board/complete_shape.rs` | part of the totals below |
+| R3.4 | The 45-degree neighbour calculation takes the leaf bounding octagon from the overlap query (`overlapping_tree_entries_list_with_bounds`) instead of fetching each tree shape | `board/search_tree.rs`, `autoroute/neighbours45.rs` | part of the totals below |
+
+Totals (instructions = user-space retired instructions, deterministic across runs):
+
+| board (`--parity`) | instructions | branches | cache-misses | SES |
+|---|---|---|---|---|
+| DAC2020_bm06 | 88.78 G → 84.26 G (−5.1 %) | −5.6 % | −4.8 % | identical |
+| DAC2020_bm11 | 47.72 G → 44.94 G (−5.8 %) | −6.8 % | −7.6 % | identical |
+| interf_u | 242.56 G → 228.76 G (−5.7 %) | −6.1 % | −15.4 % | identical |
+
+bm06 under dhat: total allocation churn 7.31 GB → 6.72 GB (−8.1 %), peak live heap unchanged
+(13.34 MB → 13.31 MB; it is dominated by the board structures). Peak RSS on the parity boards is
+unchanged within noise (bm06 ≈ 50 MB, bm11 ≈ 72 MB); interleaved wall-clock pairs in quiet
+windows showed 1.06–1.10× on bm06/bm11 (parity and default). `FASTROUTE_VERIFY_CACHES=1` passes
+(the mode now also checks the leaf-bounds equality and the single-bit-mask equality the shortcuts
+rely on). `MIMALLOC_PURGE_DELAY=100` was measured again: RSS −5…15 % on this machine but wall
+time +7…11 % in the churn-heavy parity mode, so it stays unset.
+
+Tried and reverted: bounding-box early-out in `Simplex::intersects_*` (instruction-neutral;
+most calls already overlap by box).
+
 ## Next ideas
 
 * 45-degree `completeShape` tree walk (~9 % self) and grid scans (~6 %) remain the largest

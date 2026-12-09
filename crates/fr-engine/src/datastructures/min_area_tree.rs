@@ -135,6 +135,8 @@ pub struct LeafRef<'a, O> {
     pub object: O,
     pub shape_index_in_object: i32,
     pub bounding_shape: &'a RegularTileShape,
+    /// The mask given at insertion (see [`MinAreaTree::insert_shape_masked`]).
+    pub mask: u64,
 }
 
 /// Result of [`MinAreaTree::statistics`] (Java `ShapeTree.statistics` logs these values).
@@ -338,6 +340,7 @@ impl<O: Copy> MinAreaTree<O> {
                 object,
                 shape_index_in_object: shape_index,
                 bounding_shape: &node.bounds,
+                mask: node.mask,
             }),
             _ => None,
         }

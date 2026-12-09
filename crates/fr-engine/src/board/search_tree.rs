@@ -37,6 +37,29 @@ use super::item::{Item, ItemKey, ItemKind};
 /// Java `ShapeSearchTree.DRILL_HOLE_CLEARANCE_MARGIN`.
 const DRILL_HOLE_CLEARANCE_MARGIN: i32 = 10;
 
+// Per-thread pools of scratch buffers for the hot overlap queries below (the traversal stack
+// and the clearance-sorted list are allocated and grown on every call otherwise). Take/put
+// pattern: a nested query simply takes another buffer (or a fresh one when the pool is empty),
+// so reentrancy is safe. At most two buffers are kept per thread to bound retained memory.
+thread_local! {
+    static SCRATCH_STACKS: std::cell::RefCell<Vec<Vec<u32>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SCRATCH_SORTED: std::cell::RefCell<Vec<Vec<(i32, LeafId, TreeObject, i32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn take_scratch_stack() -> Vec<u32> {
+    SCRATCH_STACKS.with(|p| p.borrow_mut().pop()).unwrap_or_default()
+}
+
+pub(crate) fn put_scratch_stack(mut v: Vec<u32>) {
+    v.clear();
+    SCRATCH_STACKS.with(|p| {
+        let mut pool = p.borrow_mut();
+        if pool.len() < 2 {
+            pool.push(v);
+        }
+    });
+}
+
 /// The Java class of a search tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TreeKind {
@@ -755,10 +778,50 @@ impl BasicBoard {
 
     /// Panics unless every leaf mask of tree `t` contains the bit of the current shape layer of
     /// the leaf and every inner mask is the union of its children (`FASTROUTE_VERIFY_CACHES`).
+    /// A single-bit mask must be exactly the shape layer's bit (the shortcut in
+    /// `object_on_layer` relies on it).
     pub(crate) fn verify_leaf_masks(&self, t: usize) {
         let tree = &self.search_trees.trees[t].tree;
-        if let Err(e) = tree.validate_masks(|object, index, mask| mask & layer_bit(self.object_shape_layer(t, object, index)) != 0) {
+        if let Err(e) = tree.validate_masks(|object, index, mask| {
+            let bit = layer_bit(self.object_shape_layer(t, object, index));
+            mask & bit != 0 && (mask.count_ones() != 1 || mask == bit)
+        }) {
             panic!("leaf masks of tree {t} invalid: {e}");
+        }
+    }
+
+    /// Panics unless every leaf's stored bounding shape equals the bounding octagon (45-degree
+    /// tree) or bounding box (90-degree tree) of the object's current tree shape
+    /// (`FASTROUTE_VERIFY_CACHES`; the shortcut in `complete_shape_45`/`complete_shape_90`
+    /// relies on it).
+    pub(crate) fn verify_leaf_bounds(&self, t: usize) {
+        let search_tree = &self.search_trees.trees[t];
+        match search_tree.kind {
+            TreeKind::Default => return,
+            TreeKind::FortyfiveDegree => {
+                for leaf in search_tree.tree.to_array() {
+                    let l = search_tree.tree.leaf(leaf).unwrap();
+                    let RegularTileShape::IntOctagon(stored) = l.bounding_shape else {
+                        panic!("leaf bounds of tree {t} invalid: 45-degree leaf is not an octagon");
+                    };
+                    let expected = self
+                        .object_tree_shape(t, l.object, l.shape_index_in_object)
+                        .expect("tree shape")
+                        .bounding_octagon()
+                        .expect("bounding octagon");
+                    assert_eq!(*stored, expected, "leaf bounds of tree {t} invalid: stored leaf octagon differs from tree shape");
+                }
+            }
+            TreeKind::NinetyDegree => {
+                for leaf in search_tree.tree.to_array() {
+                    let l = search_tree.tree.leaf(leaf).unwrap();
+                    let RegularTileShape::IntBox(stored) = l.bounding_shape else {
+                        panic!("leaf bounds of tree {t} invalid: 90-degree leaf is not a box");
+                    };
+                    let expected = self.object_tree_shape(t, l.object, l.shape_index_in_object).expect("tree shape").bounding_box();
+                    assert_eq!(*stored, expected, "leaf bounds of tree {t} invalid: stored leaf box differs from tree shape");
+                }
+            }
         }
     }
 
@@ -973,13 +1036,14 @@ impl BasicBoard {
         let tree = &self.search_trees.trees[t].tree;
         let mask = if layer < 0 { u64::MAX } else { layer_bit(layer) };
         let mut leaves = Vec::new();
-        let mut stack = Vec::new();
+        let mut stack = take_scratch_stack();
         tree.overlapping_leaves_indexed(bounds, mask, &mut stack, &mut leaves);
         if !sort_leaves_canonical(tree, &mut leaves) {
             // the comparator sort depends on the input order: use the Java traversal
             leaves.clear();
             tree.overlapping_leaves_unsorted(bounds, &mut stack, &mut leaves);
             leaves.sort_by(|a, b| tree.compare_leaves(*a, *b, ShapeSearchTree::object_cmp));
+            put_scratch_stack(stack);
             return leaves;
         }
         if super::connectivity::verify_caches() {
@@ -994,11 +1058,42 @@ impl BasicBoard {
             expected.retain(|&l| tree.leaf_mask(l) & mask != 0);
             assert_eq!(leaves, expected, "tree_overlaps: indexed result differs from the traversal");
         }
+        put_scratch_stack(stack);
         leaves
     }
 
     /// Java `ShapeSearchTree.overlappingTreeEntries(shape, layer, ignoreNetNos, treeEntries)`.
     pub fn overlapping_tree_entries(&self, t: usize, shape: &ConvexShape, layer: LayerNo, ignore_net_nos: &[NetNo], out: &mut Vec<TreeEntry>) {
+        self.overlapping_tree_entries_inner(t, shape, layer, ignore_net_nos, out, None);
+    }
+
+    /// [`Self::overlapping_tree_entries_list`] plus the stored leaf bounding shape of each entry
+    /// (parallel to the entries), for callers that only need the bounding octagon/box of the
+    /// tree shape (the 45/90-degree neighbour calculation): the leaf bounding shape is exactly
+    /// that (see `verify_leaf_bounds`), so fetching the tree shape per entry is redundant.
+    pub fn overlapping_tree_entries_list_with_bounds(
+        &self,
+        t: usize,
+        shape: &ConvexShape,
+        layer: LayerNo,
+        ignore_net_nos: &[NetNo],
+    ) -> Vec<(TreeEntry, RegularTileShape)> {
+        let mut out = Vec::new();
+        let mut bounds = Vec::new();
+        self.overlapping_tree_entries_inner(t, shape, layer, ignore_net_nos, &mut out, Some(&mut bounds));
+        debug_assert_eq!(out.len(), bounds.len());
+        out.into_iter().zip(bounds).collect()
+    }
+
+    fn overlapping_tree_entries_inner(
+        &self,
+        t: usize,
+        shape: &ConvexShape,
+        layer: LayerNo,
+        ignore_net_nos: &[NetNo],
+        out: &mut Vec<TreeEntry>,
+        mut out_bounds: Option<&mut Vec<RegularTileShape>>,
+    ) {
         let tree = &self.search_trees.trees[t];
         let Some(bounds) = shape.bounding_shape(&tree.bounding_directions()) else {
             log::warn!("ShapeSearchTree.overlaps: shape not bounded");
@@ -1006,12 +1101,13 @@ impl BasicBoard {
         };
         let leaves = self.tree_overlaps_on_layer(t, &bounds, layer);
         let is_45_degree = matches!(shape, ConvexShape::Tile(TileShape::IntOctagon(_)));
+        let layer_bit_mask = if layer >= 0 { layer_bit(layer) } else { 0 };
         let query_shape = shape.to_shape();
         for leaf in leaves {
             let l = tree.tree.leaf(leaf).unwrap();
             let object = l.object;
             let shape_index = l.shape_index_in_object;
-            let mut ignore_object = layer >= 0 && self.object_shape_layer(t, object, shape_index) != layer;
+            let mut ignore_object = layer >= 0 && !self.object_on_layer(t, object, shape_index, l.mask, layer, layer_bit_mask);
             if !ignore_object {
                 for &n in ignore_net_nos {
                     if !self.object_is_obstacle(object, n) {
@@ -1030,6 +1126,9 @@ impl BasicBoard {
                 };
                 if add_item {
                     out.push(TreeEntry { object, shape_index });
+                    if let Some(bounds) = out_bounds.as_deref_mut() {
+                        bounds.push(*l.bounding_shape);
+                    }
                 }
             }
         }
@@ -1069,14 +1168,15 @@ impl BasicBoard {
             RegularTileShape::IntOctagon(o) => RegularTileShape::IntOctagon(o.offset(max_clearance as f64)),
         };
         let leaves = self.tree_overlaps_on_layer(t, &offset_bounds, layer);
+        let layer_bit_mask = if layer >= 0 { layer_bit(layer) } else { 0 };
         // sort the found items by their clearances to clearance_class on layer
-        let mut sorted: Vec<(i32, LeafId, TreeObject, i32)> = Vec::new();
+        let mut sorted: Vec<(i32, LeafId, TreeObject, i32)> = SCRATCH_SORTED.with(|p| p.borrow_mut().pop()).unwrap_or_default();
         for leaf in leaves {
             let l = tree.tree.leaf(leaf).unwrap();
             let object = l.object;
             let key = object.item().expect("ShapeSearchTree.overlaps_with_clearance: object is not an Item");
             let shape_index = l.shape_index_in_object;
-            let mut ignore_item = layer >= 0 && self.shape_layer(key, shape_index) != layer;
+            let mut ignore_item = layer >= 0 && !self.object_on_layer(t, object, shape_index, l.mask, layer, layer_bit_mask);
             if !ignore_item {
                 for &n in ignore_net_nos {
                     if !self.items.get(key).is_obstacle_for_net(n) {
@@ -1094,7 +1194,8 @@ impl BasicBoard {
         let mut current_half_clearance = 0;
         let query_shape = shape.to_shape();
         let mut current_offset_shape = query_shape.clone();
-        for (clearance, _leaf, object, shape_index) in sorted {
+        for i in 0..sorted.len() {
+            let (clearance, _leaf, object, shape_index) = sorted[i];
             let tmp_half_clearance = clearance / 2;
             if tmp_half_clearance != current_half_clearance {
                 current_half_clearance = tmp_half_clearance;
@@ -1107,6 +1208,13 @@ impl BasicBoard {
                 out.push(TreeEntry { object, shape_index });
             }
         }
+        sorted.clear();
+        SCRATCH_SORTED.with(|p| {
+            let mut pool = p.borrow_mut();
+            if pool.len() < 2 {
+                pool.push(sorted);
+            }
+        });
     }
 
     /// Java `ShapeSearchTree.overlappingTreeEntriesWithClearance(shape, layer, ignoreNetNos,

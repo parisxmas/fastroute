@@ -7,14 +7,34 @@
 //! structure (which is why the tree reproduces Java's exactly).
 
 use fr_geom::prelude::*;
-use fr_geom::{IntBox, IntOctagon, Line, LineSegment, Side, Simplex, TileShape};
+use fr_geom::{IntBox, IntOctagon, Line, LineSegment, RegularTileShape, Side, Simplex, TileShape};
 
 use crate::autoroute::rooms::IncompleteFreeSpaceExpansionRoom;
 use crate::datastructures::TreeCursor;
-use crate::ids::NetNo;
+use crate::ids::{LayerNo, NetNo};
 
 use super::basic_board::BasicBoard;
 use super::search_tree::{layer_bit, sort_leaves_canonical, TreeKind, TreeObject};
+
+// Per-thread pool of traversal cursors: `complete_shape_*` allocate a fresh cursor (with a
+// 64-entry stack) on every call otherwise. Take/put pattern (see `take_scratch_stack` in
+// `search_tree`); `TreeCursor::start` clears the stack on reuse. At most two are kept.
+thread_local! {
+    static CURSOR_POOL: std::cell::RefCell<Vec<TreeCursor>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_cursor() -> TreeCursor {
+    CURSOR_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_else(TreeCursor::new)
+}
+
+fn put_cursor(cursor: TreeCursor) {
+    CURSOR_POOL.with(|p| {
+        let mut pool = p.borrow_mut();
+        if pool.len() < 2 {
+            pool.push(cursor);
+        }
+    });
+}
 
 impl BasicBoard {
     /// Java `ShapeSearchTree.completeShape(room, netNumber, ignoreObject, ignoreShape)` of tree
@@ -34,6 +54,7 @@ impl BasicBoard {
                 c.get() % 256 == 1
             }) {
                 self.verify_leaf_masks(t);
+                self.verify_leaf_bounds(t);
             }
         }
         match self.search_tree(t).kind {
@@ -41,6 +62,14 @@ impl BasicBoard {
             TreeKind::FortyfiveDegree => self.complete_shape_45(t, room, net_number, ignore_object, ignore_shape),
             TreeKind::NinetyDegree => self.complete_shape_90(t, room, net_number, ignore_object, ignore_shape),
         }
+    }
+
+    /// Whether the leaf's shape is on `layer`. A leaf whose mask is exactly the layer bit is on
+    /// that layer (the stored mask always contains the bit of the shape layer; see
+    /// `verify_leaf_masks`), so only other leaves (e.g. board-outline leaves with all bits) need
+    /// the shape-layer lookup.
+    pub(crate) fn object_on_layer(&self, t: usize, object: TreeObject, index: i32, leaf_mask: u64, layer: LayerNo, layer_bit_mask: u64) -> bool {
+        (leaf_mask == layer_bit_mask && layer_bit_mask != u64::MAX) || self.object_shape_layer(t, object, index) == layer
     }
 
     fn is_ignored(object: TreeObject, ignore_object: Option<TreeObject>) -> bool {
@@ -88,22 +117,26 @@ impl BasicBoard {
         // Only leaves on the room layer are processed below: skip the others (leaf masks) and
         // sort canonically, unless the order would depend on the traversal order.
         let mut leaves = Vec::new();
-        tree.tree.overlapping_leaves_masked(&bounding_shape, layer_bit(room_layer), &mut Vec::new(), &mut leaves);
+        let mut scratch_stack = super::search_tree::take_scratch_stack();
+        tree.tree.overlapping_leaves_masked(&bounding_shape, layer_bit(room_layer), &mut scratch_stack, &mut leaves);
+        super::search_tree::put_scratch_stack(scratch_stack);
         if !sort_leaves_canonical(&tree.tree, &mut leaves) {
-            let mut cursor = TreeCursor::new();
+            let mut cursor = take_cursor();
             cursor.start(&tree.tree);
             leaves.clear();
             while let Some(leaf) = cursor.next_leaf(&tree.tree, &bounding_shape) {
                 leaves.push(leaf);
             }
+            put_cursor(cursor);
             leaves.sort_by(|a, b| tree.tree.compare_leaves(*a, *b, |x, y| x.java_cmp(y)));
         }
+        let room_bit = layer_bit(room_layer);
         for leaf in leaves {
             let l = tree.tree.leaf(leaf).unwrap();
             let object = l.object;
             let shape_index = l.shape_index_in_object;
             if self.object_is_trace_obstacle(object, net_number)
-                && self.object_shape_layer(t, object, shape_index) == room_layer
+                && self.object_on_layer(t, object, shape_index, l.mask, room_layer, room_bit)
                 && !Self::is_ignored(object, ignore_object)
             {
                 let object_shape = self.object_tree_shape(t, object, shape_index).expect("tree shape");
@@ -238,7 +271,7 @@ impl BasicBoard {
         // (room shape, shape to be contained); all shapes of this tree class are octagons
         let mut result: Vec<(IntOctagon, IntOctagon)> = vec![(start_shape, shape_to_be_contained)];
         let mut new_result: Vec<(IntOctagon, IntOctagon)> = Vec::new();
-        let mut cursor = TreeCursor::new();
+        let mut cursor = take_cursor();
         cursor.start(&tree.tree);
         let layer_mask = layer_bit(room_layer);
         while let Some(leaf) = cursor.next_leaf_masked(&tree.tree, &fr_geom::RegularTileShape::IntOctagon(bounding_shape), layer_mask) {
@@ -246,15 +279,20 @@ impl BasicBoard {
             let object = l.object;
             let shape_index = l.shape_index_in_object;
             let is_obstacle = self.object_is_trace_obstacle(object, net_number);
-            let same_layer = self.object_shape_layer(t, object, shape_index) == room_layer;
+            let same_layer = self.object_on_layer(t, object, shape_index, l.mask, room_layer, layer_mask);
             if !(is_obstacle && same_layer && !Self::is_ignored(object, ignore_object)) {
                 continue;
             }
-            let object_shape = self
-                .object_tree_shape(t, object, shape_index)
-                .expect("tree shape")
-                .bounding_octagon()
-                .expect("bounding octagon");
+            // The leaf's bounding shape is the bounding octagon of the tree shape (inserted with
+            // the 45-degree bounding directions); use it directly instead of fetching the shape.
+            let object_shape = match l.bounding_shape {
+                RegularTileShape::IntOctagon(o) => *o,
+                _ => self
+                    .object_tree_shape(t, object, shape_index)
+                    .expect("tree shape")
+                    .bounding_octagon()
+                    .expect("bounding octagon"),
+            };
             new_result.clear();
             let mut new_bounding_shape = IntOctagon::EMPTY;
             for &(current_shape, current_contained) in &result {
@@ -290,6 +328,7 @@ impl BasicBoard {
             std::mem::swap(&mut result, &mut new_result);
             bounding_shape = new_bounding_shape;
         }
+        put_cursor(cursor);
         let result: Vec<IncompleteFreeSpaceExpansionRoom> = result
             .into_iter()
             .map(|(shape, contained)| IncompleteFreeSpaceExpansionRoom::new(Some(TileShape::IntOctagon(shape)), room_layer, Some(TileShape::IntOctagon(contained))))
@@ -335,22 +374,29 @@ impl BasicBoard {
             room_layer,
             Some(TileShape::IntBox(shape_to_be_contained)),
         )];
-        let mut cursor = TreeCursor::new();
+        let mut cursor = take_cursor();
         cursor.start(&tree.tree);
         let layer_mask = layer_bit(room_layer);
+        let mut new_result: Vec<IncompleteFreeSpaceExpansionRoom> = Vec::new();
         while let Some(leaf) = cursor.next_leaf_masked(&tree.tree, &fr_geom::RegularTileShape::IntBox(bounding_shape), layer_mask) {
             let l = tree.tree.leaf(leaf).unwrap();
             let object = l.object;
             let shape_index = l.shape_index_in_object;
             let is_obstacle = self.object_is_trace_obstacle(object, net_number);
-            let same_layer = self.object_shape_layer(t, object, shape_index) == room_layer;
+            let same_layer = self.object_on_layer(t, object, shape_index, l.mask, room_layer, layer_mask);
             if !(is_obstacle && same_layer && !Self::is_ignored(object, ignore_object)) {
                 continue;
             }
-            let object_shape = self.object_tree_shape(t, object, shape_index).expect("tree shape").bounding_box();
-            let mut new_result: Vec<IncompleteFreeSpaceExpansionRoom> = Vec::new();
+            // The leaf's bounding shape is the bounding box of the tree shape (inserted with the
+            // orthogonal bounding directions); use it directly instead of fetching the shape.
+            let object_shape = match l.bounding_shape {
+                RegularTileShape::IntBox(b) => *b,
+                _ => self.object_tree_shape(t, object, shape_index).expect("tree shape").bounding_box(),
+            };
+            new_result.clear();
             let mut new_bounding_shape = IntBox::EMPTY;
-            for current_room in result {
+            let mut current_rooms = std::mem::take(&mut result);
+            for current_room in current_rooms.drain(..) {
                 let current_shape = *current_room.shape.as_ref().unwrap().as_int_box().expect("IntBox room shape");
                 let overlaps = current_shape.overlaps(&object_shape);
                 if overlaps {
@@ -364,9 +410,11 @@ impl BasicBoard {
                             }
                         }
                     }
+                    let first_new = new_result.len();
                     let restrained = restrain_shape_90(&current_room, &object_shape);
                     new_result.extend(restrained);
-                    for tmp in &new_result {
+                    // union idempotent: only the newly added rooms need unioning (as in the 45-degree tree)
+                    for tmp in &new_result[first_new..] {
                         new_bounding_shape = new_bounding_shape.union_int_box(&tmp.shape.as_ref().unwrap().bounding_box());
                     }
                 } else {
@@ -374,9 +422,11 @@ impl BasicBoard {
                     new_result.push(current_room);
                 }
             }
-            result = new_result;
+            std::mem::swap(&mut result, &mut new_result);
+            new_result = current_rooms;
             bounding_shape = new_bounding_shape;
         }
+        put_cursor(cursor);
         result
     }
 }
