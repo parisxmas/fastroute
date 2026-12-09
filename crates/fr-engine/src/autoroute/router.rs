@@ -107,11 +107,16 @@ impl AutorouteEngine {
         // fastroute: an end on an inactive plane layer is fine if it is the net's plane itself
         // (the connection is a via into the plane). Java rejects it, so plane nets only got
         // connected to their plane by the fanout stage.
+        // A fanout towards the plane (`plane_destinations_only`) ends at its first drill, on the
+        // plane layer, with no target item.
         let end_ok = |layer: i32, item: Option<ItemKey>| {
             ctrl.layer_active[layer as usize]
                 || (ctrl.connect_to_planes
                     && !board.layer_structure.layers[layer as usize].is_signal
-                    && item.is_some_and(|k| board.item(k).is_conduction_area()))
+                    && match item {
+                        Some(k) => board.item(k).is_conduction_area(),
+                        None => ctrl.is_fanout && ctrl.plane_destinations_only,
+                    })
         };
         if !end_ok(autoroute_result.start_layer, autoroute_result.start_item)
             || !end_ok(autoroute_result.target_layer, autoroute_result.target_item)
@@ -245,6 +250,22 @@ impl RoutingBoard {
         result
     }
 
+    /// fastroute ([`BasicBoard::plane_targets_first`](crate::board::BasicBoard)): the conduction
+    /// areas (planes) in `set` if the net contains a plane, `None` if the option is off or
+    /// there are none.
+    pub fn plane_targets(&self, net_no: NetNo, set: &ItemSet) -> Option<ItemSet> {
+        if !self.basic.plane_targets_first || !self.rules.nets.get(net_no).is_some_and(|n| n.contains_plane()) {
+            return None;
+        }
+        let mut planes = ItemSet::new();
+        for k in set.iter() {
+            if self.item(k).is_conduction_area() {
+                planes.insert(self.item(k).id(), k);
+            }
+        }
+        (!planes.is_empty()).then_some(planes)
+    }
+
     /// Java `fanout(pin, routerSettings, ripupCosts, stoppableThread, timeLimit)`: routes from the
     /// pin to the first via, if the pin and its connected set have only 1 layer. Ripup is allowed
     /// if `ripup_costs >= 0`.
@@ -331,7 +352,23 @@ impl RoutingBoard {
         let mut ripped_item_list = ItemSet::new();
         self.init_autoroute(pin_net_no, ctrl.trace_clearance_class, stop, time_limit, false);
         let mut result: Option<AutorouteAttemptResult> = None;
-        if sorted_unconnected_list.len() <= 4 {
+        // fastroute: a pin of a plane net fans out with a via into the plane, not with a trace
+        // to a neighbouring pin of the net; the usual targets if that fails
+        if let Some(planes) = self.plane_targets(pin_net_no, &unconnected_set) {
+            let mut plane_ctrl = ctrl.clone();
+            plane_ctrl.connect_to_planes = true;
+            plane_ctrl.plane_destinations_only = true;
+            plane_ctrl.rebuild_via_info(self, router_settings.get_plane_via_costs(), pin_net_no);
+            let r = self.autoroute_connection(&pin_connected_set, &planes, &plane_ctrl, &mut ripped_item_list, None);
+            if r.state == AutorouteAttemptState::Routed {
+                result = Some(r);
+            } else {
+                ripped_item_list = ItemSet::new();
+            }
+        }
+        if result.is_some() {
+            // routed into the plane
+        } else if sorted_unconnected_list.len() <= 4 {
             if let Some(&closest_target) = sorted_unconnected_list.first() {
                 // 1. Try to route to the closest target first
                 let mut closest = ItemSet::new();
@@ -388,6 +425,10 @@ pub struct ConnectionRouterParams {
     /// fastroute: a connection may end in a via into the net's plane (see
     /// [`AutorouteControl::connect_to_planes`]).
     pub connect_to_planes: bool,
+    /// fastroute: if a plane net's pins cannot reach the plane, they may be connected to the
+    /// net's other items (see `RoutingBoard::plane_targets`). Off in the optimizer, which would
+    /// otherwise trade a via into the plane for a trace to the next pin.
+    pub plane_fallback: bool,
 }
 
 /// The result of [`route_connection`].
@@ -477,7 +518,33 @@ fn route_connection_impl(
     let time_limit = board.time_limits.make(max_milliseconds as i32);
     board.init_autoroute(route_net_no, ctrl.trace_clearance_class, stop, Some(time_limit.clone()), params.retain_autoroute_database);
     let max_item_id_before_route = crate::datastructures::IdGenerator::max_generated_id(&board.communication.id_generator);
-    let autoroute_result = board.autoroute_connection(&route_start_set, &route_dest_set, &ctrl, ripped_item_list, ripup_costs.as_deref_mut());
+    // fastroute: a plane net connects to its plane (a via into it) before it connects to its
+    // other pins; the whole unconnected set if that fails
+    let mut autoroute_result = None;
+    let mut tried_plane = false;
+    if contains_plane {
+        if let Some(planes) = board.plane_targets(route_net_no, &route_dest_set) {
+            tried_plane = true;
+            let mut plane_ctrl = ctrl.clone();
+            plane_ctrl.plane_destinations_only = true;
+            let r = board.autoroute_connection(&route_start_set, &planes, &plane_ctrl, ripped_item_list, ripup_costs.as_deref_mut());
+            if r.state == AutorouteAttemptState::Routed {
+                autoroute_result = Some(r);
+            } else {
+                *ripped_item_list = ItemSet::new();
+            }
+        }
+    }
+    let autoroute_result = match autoroute_result {
+        Some(r) => r,
+        None if tried_plane && !params.plane_fallback => {
+            return ConnectionRouteOutcome {
+                result: AutorouteAttemptResult::with_details(AutorouteAttemptState::Failed, "Failed to route connection to the plane."),
+                max_item_id_before_route: Some(max_item_id_before_route),
+            };
+        }
+        None => board.autoroute_connection(&route_start_set, &route_dest_set, &ctrl, ripped_item_list, ripup_costs.as_deref_mut()),
+    };
     if autoroute_result.state == AutorouteAttemptState::Routed {
         board.opt_changed_area(&[], None, params.trace_pull_tight_accuracy, Some(&ctrl.trace_costs), stop, TIME_LIMIT_TO_PREVENT_ENDLESS_LOOP);
     }

@@ -24,7 +24,7 @@ The plugin finds `fastroute` in this order: `$FASTROUTE_BIN`, the bundled
 | Max. passes | 0 | Autorouter pass limit (0 = until done/stagnant). |
 | Remove existing tracks | off | Deletes unlocked tracks/vias first; locked ones are kept. |
 | Keep all existing tracks unchanged | off | Routes only the open connections. Otherwise unlocked existing tracks are part of the routing: the router may move, shorten or reroute them while it optimizes (locked ones are always kept). Unlocked tracks are locked for the run and unlocked again afterwards. CLI: `--keep-existing`. |
-| Route zone nets with tracks | on | KiCad exports copper zones as Specctra *planes* covering the zone outline, so the router assumes every pad of the zone's net is connected; the refilled zone may cut pads off. Pours are removed and their nets routed with tracks. A power-type layer with a plane covering most of the board stays a plane layer (pads connect through vias); other power-type layers are routed like signal layers. |
+| Route zone nets with tracks | on | KiCad exports copper zones as Specctra *planes* covering the zone outline, so the router assumes every pad of the zone's net is connected; the refilled zone may cut pads off. Pours are removed and their nets routed with tracks. A power-type layer with a plane covering most of the board stays a plane layer (pads connect through vias), and so does an inner layer of any type whose zone covers most of the board and that carries no tracks of other nets (e.g. the GND layer of a 4-layer board, which KiCad types "signal"); other power-type layers are routed like signal layers. |
 | Keep tracks away from copper texts | on | KiCad's export omits copper texts; each glyph is added as a keepout. |
 | Respect minimum track width | on | Uses *Board Setup → Constraints → Minimum track width*: neck-down stops there, and connections that do not fit are retried with traces of that width. The board's copper-to-edge clearance is passed on as well. |
 | Keep zone stitching vias | on | Vias that no track touches (GND stitching, thermal vias) are locked for the run and kept, also with *Remove existing tracks*. Freerouting treats a lone via as a dangling tail and removes it after every pass. CLI: `--no-keep-stitching` turns it off. |
@@ -94,10 +94,12 @@ of `impedance_cli.py` for `90d`-style targets contain such constraints. By hand:
   (constraint diff_pair_gap (opt 0.2mm)))
 ```
 
-Zones: by default a zone on a *power*-type layer covering at least half of the
-board stays a plane (pads connect with vias, no tracks on that layer); other
-zones are removed for routing and their nets are routed with tracks, then the
-zones are refilled. `--zones-as-planes` (`route_zone_nets=False`) keeps every
+Zones: by default a zone covering at least half of the board stays a plane
+(pads connect with vias, no tracks on that layer) if its layer is of *power*
+type, or an inner layer without tracks of other nets; other zones are removed
+for routing and their nets are routed with tracks, then the zones are refilled.
+Pads of a plane net get their own via into the plane; they are joined to other
+pads of the net only where no via fits. `--zones-as-planes` (`route_zone_nets=False`) keeps every
 zone as a plane instead, like the plain Freerouting flow.
 
 Other `route_cli.py` options:

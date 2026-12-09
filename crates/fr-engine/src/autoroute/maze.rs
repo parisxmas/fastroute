@@ -285,6 +285,9 @@ impl<'a> MazeSearchEngine<'a> {
         }
         if let Expandable::Target(t) = list_element.door {
             if self.eng.is_destination_door(t) {
+                if self.ctrl.plane_destinations_only && !self.board.item(self.eng.target_door(t).item).is_conduction_area() {
+                    return true; // fastroute: not the plane, a dead end
+                }
                 // The destination is reached.
                 self.destination_door = Some(list_element.door);
                 self.section_no_of_destination_door = list_element.section_no_of_door;
@@ -1205,6 +1208,14 @@ impl<'a> MazeSearchEngine<'a> {
             let mut contact_count = 0;
             for contact in contact_list.iter() {
                 let c = self.board.item(contact);
+                // fastroute: a via into a plane may be ripped (its pin is routed to the plane
+                // again); Freerouting never rips it, so with many plane vias a connection between
+                // them can stay unrouted. The plane counts as a contact: a via with one trace
+                // into the plane is not free to rip.
+                if self.board.basic.plane_targets_first && c.is_conduction_area() {
+                    contact_count += 1;
+                    continue;
+                }
                 if !c.is_trace() || c.is_user_fixed() {
                     return -1;
                 }

@@ -464,6 +464,7 @@ fn run() -> Result<(), String> {
     }
     if !args.parity && !args.no_enhancements {
         board.fallback_vias_own_class = true;
+        board.plane_targets_first = true;
         board.set_overlap_contacts(true);
         let n = board.mark_stitching_vias();
         if n > 0 {

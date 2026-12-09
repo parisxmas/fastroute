@@ -1328,7 +1328,9 @@ def strip_planes(dsn_path, keep_net=None):
 
     Exception: a power-type layer with a plane covering most of the board is a
     real plane layer. Its plane is kept (pads reach it reliably through vias)
-    and the router keeps the layer free of tracks. Other power-type layers
+    and the router keeps the layer free of tracks. The same holds for an inner
+    layer of any type with such a plane and no tracks of other nets (KiCad types
+    inner layers "signal" by default); it becomes a power layer. Other power-type layers
     (e.g. a top layer typed "power" with a few pours) become signal layers,
     since Freerouting never routes on power layers. Planes whose net satisfies
     `keep_net` (the obstacle zones) are kept as well. Returns the number of removed planes.
@@ -1358,14 +1360,32 @@ def strip_planes(dsn_path, keep_net=None):
         planes.append((j, k, layer, area, net))
         i = k
 
-    power_layers = set(
-        m.group(1)
-        for m in re.finditer(r'\(layer\s+"?([^\s"()]+)"?\s*\(type\s+power\)', text)
-    )
-    plane_layers = {
+    layer_types = [
+        (m.group(1), m.group(2))
+        for m in re.finditer(r'\(layer\s+"?([^\s"()]+)"?\s*\(type\s+(\w+)\)', text)
+    ]
+    power_layers = {name for name, kind in layer_types if kind == "power"}
+    inner_layers = {name for name, _ in layer_types[1:-1]}
+    big = {
         layer
         for _, _, layer, area, _ in planes
-        if layer in power_layers and board_area > 0 and area >= PLANE_LAYER_MIN_COVERAGE * board_area
+        if board_area > 0 and area >= PLANE_LAYER_MIN_COVERAGE * board_area
+    }
+    # nets with wiring on each layer (an inner layer carrying other nets' tracks is a signal layer)
+    wired = {}
+    for m in re.finditer(r'\(wire\s*\(\w+\s+"?([^\s"()]+)"?', text):
+        net = re.search(r'\(net\s+("[^"]*"|[^\s()]+)', text[m.start():_scope_end(text, m.start())])
+        wired.setdefault(m.group(1), set()).add(net.group(1).strip('"') if net else None)
+    plane_nets = {}
+    for _, _, layer, _, net in planes:
+        plane_nets.setdefault(layer, set()).add(net)
+    # A power-type layer with a big plane is a plane layer; so is an inner layer of any type
+    # whose zones cover most of the board (KiCad types inner layers "signal" by default, a
+    # 4-layer board's GND layer included) unless it has tracks of other nets.
+    plane_layers = {
+        layer
+        for layer in big
+        if layer in power_layers or (layer in inner_layers and wired.get(layer, set()) <= plane_nets.get(layer, set()))
     }
 
     out, pos, removed = [], 0, 0
@@ -1381,6 +1401,10 @@ def strip_planes(dsn_path, keep_net=None):
     for layer in power_layers - plane_layers:
         result = re.sub(
             r'(\(layer\s+"?' + re.escape(layer) + r'"?\s*\(type\s+)power\)', r"\1signal)", result
+        )
+    for layer in plane_layers - power_layers:
+        result = re.sub(
+            r'(\(layer\s+"?' + re.escape(layer) + r'"?\s*\(type\s+)\w+\)', r"\1power)", result
         )
     Path(dsn_path).write_text(result, encoding="utf-8")
     return removed

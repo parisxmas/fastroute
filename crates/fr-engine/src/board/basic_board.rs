@@ -89,6 +89,10 @@ pub struct BasicBoard {
     /// fastroute: the fanout's fallback to the board's default vias only takes vias of the
     /// net's own via clearance class (see `RoutingBoard::fanout`).
     pub fallback_vias_own_class: bool,
+    /// fastroute: pins of a plane net are routed to the plane first (a via into it) and only
+    /// to the net's other items if that fails. Freerouting routes to the nearest unconnected
+    /// item, often a neighbouring pin of the net. See `RoutingBoard::plane_targets`.
+    pub plane_targets_first: bool,
     /// fastroute: a fixed via that touches no trace is a zone stitching via (KiCad exports
     /// locked vias as `(type fix)`): it is not an incomplete connection and not routed to.
     /// See [`Self::is_stitching_via`].
@@ -182,6 +186,7 @@ impl BasicBoard {
             java_variant: JavaVariant::Source,
             overlap_contacts: false,
             fallback_vias_own_class: false,
+            plane_targets_first: false,
             stitching_vias: false,
             stitching_via_ids: HashSet::new(),
             undo: super::undo::UndoJournal::default(),

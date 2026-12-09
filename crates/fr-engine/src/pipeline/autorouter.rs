@@ -225,6 +225,7 @@ impl BatchAutorouter {
             retain_autoroute_database: self.retain_autoroute_database,
             trace_pull_tight_accuracy: self.trace_pull_tight_accuracy,
             connect_to_planes: self.enhancements,
+            plane_fallback: !self.is_optimizer_autorouter,
         }
     }
 
