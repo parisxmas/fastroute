@@ -84,20 +84,20 @@ def read_board(cli: str, project: Path, board: str) -> tuple[dict, str]:
     """The board as `read_document` answers it, all pages merged, and the
     run's mode (`headless` or `attached`)."""
     header, elements, mode, offset = None, {}, "headless", 0
+    # A run attached to an open Signex reads the document it already has (the
+    # agent channel opens no path); a headless run opens it first.
+    opened = False
     while True:
-        results = run_signex(
-            cli,
-            project,
-            [
-                {"id": "open_document", "args": {"path": board}},
-                {
-                    "id": "read_document",
-                    "args": {"document": board, "offset": str(offset), "limit": "500"},
-                },
-            ],
-            ["--mode", "plan"],
-        )
+        read = {
+            "id": "read_document",
+            "args": {"document": board, "offset": str(offset), "limit": "500"},
+        }
+        commands = [{"id": "open_document", "args": {"path": board}}, read] if opened else [read]
+        results = run_signex(cli, project, commands, ["--mode", "plan"])
         answer = results[-1]
+        if answer.get("status") != "answered" and not opened and answer.get("mode") != "attached":
+            opened = True
+            continue
         if answer.get("status") != "answered":
             raise SignexError(f"read_document: {answer.get('error') or answer}")
         mode = answer.get("mode", mode)
@@ -535,8 +535,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     extra = ["--keep-going"]
-    commands = [{"id": "open_document", "args": {"path": args.board}}] + commands
     if mode == "headless":
+        commands = [{"id": "open_document", "args": {"path": args.board}}] + commands
         commands.append({"id": "save_document", "args": {"document": args.board}})
         extra.append("--save")
     results = run_signex(cli, project, commands, extra)

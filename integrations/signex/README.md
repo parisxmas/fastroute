@@ -26,7 +26,20 @@ python3 fastroute_signex.py path/to/project.snxprj board.snxpcb \
 - With the project **closed** in Signex the run is headless and saves the board.
 - With the project **open** in Signex, turn on Preferences › System › General ›
   "Allow agent connections"; the tracks then land in the open window, unsaved,
-  so you can review them and save or undo.
+  so you can review them and save or undo. Under the default agent permission
+  mode (Manual) the window asks before the first edit: answer **Allow for this
+  session** once and the rest of the run goes through; with the project's mode
+  set to Auto-edit it is not asked.
+- From Signex's menu: list the bridge under `external_tools` in Signex's
+  `prefs.json` (Tools ▸ External Tools, see Signex's `docs/MENU_BAR.md`):
+
+  ```json
+  "external_tools": [
+    { "name": "Autoroute with fastroute",
+      "command": ["python3", "/path/to/fastroute_signex.py", "{project}", "{document}",
+                  "--fastroute", "/path/to/fastroute"] }
+  ]
+  ```
 - `--dry-run` routes and prints the summary without changing the board;
   `--work-dir` keeps the `.dsn`, `.ses` and fastroute's JSON report.
 - Existing tracks and vias are passed to fastroute as fixed wiring: only what is
@@ -34,7 +47,10 @@ python3 fastroute_signex.py path/to/project.snxprj board.snxpcb \
 
 ## Checked on
 
-The five real boards of Signex's test corpus
+Attached to a running Signex (the project open, Auto-edit): the tracks and
+vias land in the open board, unsaved, and the file on disk is untouched.
+
+Headless, the five real boards of Signex's test corpus
 (`crates/signex-types/tests/corpus/pcb/real/`), with their routing removed:
 every board fully routed (Signex `board_status`: 0 unrouted nets) and Signex's
 own `check_drc` reports no finding.
